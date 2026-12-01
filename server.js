@@ -1,13 +1,40 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const url = require('url');
 const crypto = require('crypto');
 const smsService = require('./smsService');
 
 const PORT = process.env.PORT || 3000;
-const DB_FILE = path.join(__dirname, 'data', 'db.json');
-const PUBLIC_DIR = path.join(__dirname, 'public');
+
+// Support both nested (data/, public/) and flat root repository layouts
+const DATA_DB_FILE = path.join(__dirname, 'data', 'db.json');
+const ROOT_DB_FILE = path.join(__dirname, 'db.json');
+const DATA_SEED_FILE = path.join(__dirname, 'data', 'seed.json');
+const ROOT_SEED_FILE = path.join(__dirname, 'seed.json');
+
+const SEED_FILE = fs.existsSync(DATA_SEED_FILE) ? DATA_SEED_FILE : ROOT_SEED_FILE;
+const DB_FILE = fs.existsSync(DATA_DB_FILE)
+  ? DATA_DB_FILE
+  : (fs.existsSync(ROOT_DB_FILE) ? ROOT_DB_FILE : DATA_DB_FILE);
+
+const NESTED_PUBLIC_DIR = path.join(__dirname, 'public');
+const PUBLIC_DIR = fs.existsSync(path.join(NESTED_PUBLIC_DIR, 'index.html'))
+  ? NESTED_PUBLIC_DIR
+  : __dirname;
+
+const BLOCKED_ROOT_FILES = new Set([
+  'server.js',
+  'smsservice.js',
+  'sms-config.json',
+  'package.json',
+  'package-lock.json',
+  'db.json',
+  'seed.json',
+  'render.yaml',
+  'start.bat',
+  'push_to_github.bat',
+  'readme.md'
+]);
 
 // In-memory active OTP store: phone -> { otp, expiresAt }
 const activeOtps = {
@@ -35,7 +62,8 @@ const MIME_TYPES = {
 // Database Helpers
 function readDb() {
   try {
-    const raw = fs.readFileSync(DB_FILE, 'utf8');
+    const targetFile = fs.existsSync(DB_FILE) ? DB_FILE : SEED_FILE;
+    const raw = fs.readFileSync(targetFile, 'utf8');
     return JSON.parse(raw);
   } catch (err) {
     console.error('Error reading DB:', err);
@@ -45,6 +73,7 @@ function readDb() {
 
 function writeDb(data) {
   try {
+    fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
     fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf8');
   } catch (err) {
     console.error('Error saving DB:', err);
@@ -86,9 +115,9 @@ function generateQrToken(prefix, rentalId) {
 
 // Request Handler
 const server = http.createServer(async (req, res) => {
-  const parsedUrl = url.parse(req.url, true);
+  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = parsedUrl.pathname;
-  const query = parsedUrl.query;
+  const query = Object.fromEntries(parsedUrl.searchParams.entries());
   const method = req.method;
 
   // Handle CORS Preflight
@@ -620,9 +649,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (method === 'POST' && pathname === '/api/reset') {
-    const seedPath = path.join(__dirname, 'data', 'seed.json');
-    if (fs.existsSync(seedPath)) {
-      const seedContent = fs.readFileSync(seedPath, 'utf8');
+    if (fs.existsSync(SEED_FILE)) {
+      const seedContent = fs.readFileSync(SEED_FILE, 'utf8');
+      fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
       fs.writeFileSync(DB_FILE, seedContent, 'utf8');
     }
     return sendJson(res, 200, { success: true, message: 'Database reset to demo state' });
@@ -631,11 +660,27 @@ const server = http.createServer(async (req, res) => {
   // ==========================================
   // --- STATIC FILE SERVING ---
   // ==========================================
-  let filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname);
+  let decodedPath = pathname;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch (e) {
+    decodedPath = pathname;
+  }
+  const requestedRelative = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+  const resolvedPublic = path.resolve(PUBLIC_DIR);
+  let filePath = path.resolve(resolvedPublic, requestedRelative);
 
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+  if (filePath !== resolvedPublic && !filePath.startsWith(resolvedPublic + path.sep)) {
     res.writeHead(403, { 'Content-Type': 'text/plain' });
     return res.end('Access Denied');
+  }
+
+  if (resolvedPublic === path.resolve(__dirname)) {
+    const baseName = path.basename(filePath).toLowerCase();
+    if (baseName.startsWith('.') || BLOCKED_ROOT_FILES.has(baseName)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('Access Denied');
+    }
   }
 
   fs.stat(filePath, (err, stats) => {
